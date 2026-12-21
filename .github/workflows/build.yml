@@ -1,0 +1,22 @@
+name: Build DMG
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugins
+        run: |
+          cmake -B build -G Xcode
+          cmake --build build --config Release --target ShaperAU_AU ShaperAUMidi_AU
+      - name: Make installer and DMG
+        run: |
+          mkdir -p root dmg
+          cp -R build/ShaperAU*_artefacts/Release/AU/*.component root/
+          pkgbuild --root root --identifier com.legatolabz.shaper.pkg --version 1.0.0 \
+            --install-location /Library/Audio/Plug-Ins/Components "dmg/Install Legato Labz Shaper.pkg"
+          hdiutil create -volname "Legato Labz Shaper" -srcfolder dmg -ov -format UDZO LegatoLabzShaper.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LegatoLabzShaper-dmg
+          path: LegatoLabzShaper.dmg
