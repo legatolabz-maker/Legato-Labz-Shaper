@@ -1,4 +1,8 @@
 #include <JuceHeader.h>
+#include <algorithm>
+#include <functional>
+#include <vector>
+#include "Logo.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -74,7 +78,7 @@ static APVTS::ParameterLayout layout()
     using namespace juce;
     APVTS::ParameterLayout p;
     auto id = [] (const char* s) { return ParameterID { s, 1 }; };
-    p.add (std::make_unique<AudioParameterChoice> (id ("rate"), "Rate", StringArray { "1/1", "1/2", "1/4", "1/8" }, 2),
+    p.add (std::make_unique<AudioParameterChoice> (id ("rate"), "Rate", StringArray { "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1 bar", "2 bar", "4 bar" }, 2),
            std::make_unique<AudioParameterChoice> (id ("mode"), "Trigger", StringArray { "Sync", "MIDI", "Audio" }, 0),
            std::make_unique<AudioParameterFloat> (id ("mix"), "Mix", 0.0f, 100.0f, 100.0f),
            std::make_unique<AudioParameterFloat> (id ("shift"), "Shift", -0.25f, 0.25f, 0.0f),
@@ -102,6 +106,7 @@ public:
     APVTS state;
     std::array<std::atomic<float>, 128> scope {};
     std::atomic<float> position { 0.0f };
+    juce::String presetName { "Classic" };
 
     float value (const char* id) const { return state.getRawParameterValue (id)->load(); }
 
@@ -149,16 +154,19 @@ public:
             }
         }
 
-        double bpm = 120.0, ppq = freePpq;
+        double bpm = 120.0, ppq = freePpq, barQ = 4.0;
         if (auto* head = getPlayHead())
             if (auto pos = head->getPosition())
             {
                 bpm = pos->getBpm().orFallback (120.0);
+                if (auto ts = pos->getTimeSignature()) barQ = ts->numerator * 4.0 / (double) juce::jmax (1, ts->denominator);
                 if (pos->getIsPlaying()) ppq = pos->getPpqPosition().orFallback (freePpq);
             }
 
         const int mode = (int) value ("mode");
-        const double quarters = 4.0 / (double) (1 << (int) value ("rate"));
+        const int rateIdx = (int) value ("rate");
+        const double quarters = rateIdx <= 5 ? 4.0 / (double) (1 << rateIdx)
+                                              : barQ * (rateIdx == 6 ? 1.0 : rateIdx == 7 ? 2.0 : 4.0);
         const double length = quarters * 60.0 * sr / bpm, step = bpm / (60.0 * sr);
         const float mix = value ("mix") * 0.01f, shift = value ("shift");
         const float level = juce::Decibels::decibelsToGain (value ("thresh"));
@@ -233,21 +241,28 @@ public:
     const juce::String getProgramName (int) override  { return {}; }
     void changeProgramName (int, const juce::String&) override {}
 
-    void getStateInformation (juce::MemoryBlock& data) override
+    juce::ValueTree currentTree()
     {
         auto tree = state.copyState();
         tree.setProperty ("curve", curveToString (getCurve()), nullptr);
-        if (auto xml = tree.createXml()) copyXmlToBinary (*xml, data);
+        tree.setProperty ("preset", presetName, nullptr);
+        return tree;
+    }
+    void loadTree (juce::ValueTree tree)
+    {
+        state.replaceState (tree);
+        ShapeCurve d;
+        if (curveFromString (tree.getProperty ("curve").toString(), d)) setCurve (d);
+        presetName = tree.getProperty ("preset", "Classic").toString();
+    }
+
+    void getStateInformation (juce::MemoryBlock& data) override
+    {
+        if (auto xml = currentTree().createXml()) copyXmlToBinary (*xml, data);
     }
     void setStateInformation (const void* data, int size) override
     {
-        if (auto xml = getXmlFromBinary (data, size))
-        {
-            auto tree = juce::ValueTree::fromXml (*xml);
-            state.replaceState (tree);
-            ShapeCurve d;
-            if (curveFromString (tree.getProperty ("curve").toString(), d)) setCurve (d);
-        }
+        if (auto xml = getXmlFromBinary (data, size)) loadTree (juce::ValueTree::fromXml (*xml));
     }
 
 private:
@@ -268,7 +283,7 @@ namespace Labz
     const juce::Colour bg    { 0xff0e1014 };
     const juce::Colour panel { 0xff161a21 };
     const juce::Colour edge  { 0xff2a303a };
-    const juce::Colour gold  { 0xffd8b36a };
+    const juce::Colour gold  { 0xffd0a939 };
     const juce::Colour ivory { 0xffece6d8 };
     const juce::Colour muted { 0xff8b919c };
 }
@@ -495,6 +510,56 @@ private:
     float startC = 0.0f;
 };
 
+// -------------------------------------------------------------------- presets
+static juce::File presetDir()
+{
+    auto base = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory);
+   #if JUCE_MAC
+    base = base.getChildFile ("Application Support");
+   #endif
+    auto dir = base.getChildFile ("Legato Labz").getChildFile ("Shaper").getChildFile ("Presets");
+    dir.createDirectory();
+    return dir;
+}
+
+struct PresetItem { juce::String name; int factory = -1; juce::File file; };
+
+static std::vector<PresetItem> allPresets()
+{
+    std::vector<PresetItem> v, users;
+    for (int i = 0; i < 16; ++i) v.push_back ({ juce::String (presets[i].name), i, juce::File() });
+    for (auto& f : presetDir().findChildFiles (juce::File::findFiles, false, "*.lshp"))
+        users.push_back ({ f.getFileNameWithoutExtension(), -1, f });
+    std::sort (users.begin(), users.end(), [] (const PresetItem& a, const PresetItem& b) { return a.name.compareIgnoreCase (b.name) < 0; });
+    v.insert (v.end(), users.begin(), users.end());
+    return v;
+}
+
+class PresetBar : public juce::Component
+{
+public:
+    std::function<void()> onClick;
+    juce::String text;
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (Labz::panel);
+        g.fillRoundedRectangle (r, 7.0f);
+        g.setColour (Labz::edge);
+        g.drawRoundedRectangle (r, 7.0f, 1.0f);
+        g.setColour (Labz::ivory);
+        g.setFont (juce::Font (juce::FontOptions (13.0f)));
+        g.drawText (text, getLocalBounds().withTrimmedLeft (12).withTrimmedRight (28), juce::Justification::centredLeft, true);
+        juce::Path tri;
+        const float cx = r.getRight() - 15.0f, cy = r.getCentreY();
+        tri.addTriangle (cx - 4.5f, cy - 2.5f, cx + 4.5f, cy - 2.5f, cx, cy + 3.0f);
+        g.setColour (Labz::gold);
+        g.fillPath (tri);
+    }
+    void mouseUp (const juce::MouseEvent& e) override { if (contains (e.getPosition()) && onClick) onClick(); }
+};
+
 // ---------------------------------------------------------------------- editor
 class Editor : public juce::AudioProcessorEditor
 {
@@ -502,12 +567,9 @@ public:
     explicit Editor (Shaper& s) : AudioProcessorEditor (s), proc (s), display (s)
     {
         setLookAndFeel (&look);
+        markImg = juce::ImageCache::getFromMemory (LogoData::mark, LogoData::markSize);
+        wordImg = juce::ImageCache::getFromMemory (LogoData::word, LogoData::wordSize);
         addAndMakeVisible (display);
-
-        for (int i = 0; i < 16; ++i) preset.addItem (presets[i].name, i + 1);
-        preset.setTextWhenNothingSelected ("Load preset curve...");
-        preset.onChange = [this] { proc.setCurve (presetCurve (preset.getSelectedId() - 1)); };
-        addAndMakeVisible (preset);
 
         const char* boxIds[] = { "mode", "rate" };
         for (int i = 0; i < 2; ++i)
@@ -544,9 +606,18 @@ public:
         addAndMakeVisible (split);
         splitLink = std::make_unique<APVTS::ButtonAttachment> (s.state, "split", split);
 
-        auto names2 = juce::Font::findAllTypefaceNames();
-        serif = names2.contains ("Didot") ? "Didot" : names2.contains ("Georgia") ? "Georgia" : "Times New Roman";
-        setSize (720, 500);
+        addAndMakeVisible (prev);
+        addAndMakeVisible (next);
+        addAndMakeVisible (presetBar);
+        addAndMakeVisible (saveButton);
+        prev.onClick = [this] { step (-1); };
+        next.onClick = [this] { step (1); };
+        presetBar.onClick = [this] { showMenu(); };
+        saveButton.onClick = [this] { askSave(); };
+        saveButton.setColour (juce::TextButton::buttonColourId, Labz::panel);
+        saveButton.setColour (juce::TextButton::textColourOffId, Labz::gold);
+        refreshName();
+        setSize (720, 504);
     }
     ~Editor() override { setLookAndFeel (nullptr); }
 
@@ -555,51 +626,129 @@ public:
         g.setGradientFill (juce::ColourGradient (juce::Colour (0xff171b23), 0.0f, 0.0f, Labz::bg, 0.0f, (float) getHeight(), false));
         g.fillAll();
 
-        // logo mark: a legato slur tying two notes
-        const float mx = 26.0f, my = 22.0f;
-        juce::Path slur;
-        slur.startNewSubPath (mx, my + 20.0f);
-        slur.cubicTo (mx + 6.0f, my - 2.0f, mx + 34.0f, my - 2.0f, mx + 40.0f, my + 20.0f);
-        g.setColour (Labz::gold);
-        g.strokePath (slur, juce::PathStrokeType (2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.fillEllipse (mx - 5.0f, my + 17.0f, 10.0f, 7.5f);
-        g.fillEllipse (mx + 35.0f, my + 17.0f, 10.0f, 7.5f);
-
-        g.setColour (Labz::gold);
-        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)).withExtraKerningFactor (0.42f));
-        g.drawText ("LEGATO LABZ", 84, 14, 260, 16, juce::Justification::centredLeft);
-        g.setColour (Labz::ivory);
-        g.setFont (juce::Font (juce::FontOptions (serif, 34.0f, juce::Font::italic)));
-        g.drawText ("Shaper", 82, 28, 260, 40, juce::Justification::centredLeft);
-
+        if (markImg.isValid() && wordImg.isValid())
+        {
+            g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+            const float lh = 60.0f, y = 14.0f;
+            const float mw = lh * (float) markImg.getWidth() / (float) markImg.getHeight();
+            const float ww = lh * (float) wordImg.getWidth() / (float) wordImg.getHeight();
+            g.drawImage (markImg, juce::Rectangle<float> (22.0f, y, mw, lh), juce::RectanglePlacement::centred);
+            g.drawImage (wordImg, juce::Rectangle<float> (22.0f + mw + 14.0f, y, ww, lh), juce::RectanglePlacement::centred);
+        }
         g.setColour (Labz::gold.withAlpha (0.35f));
-        g.fillRect (20.0f, 72.0f, (float) getWidth() - 40.0f, 1.0f);
+        g.fillRect (20.0f, 86.0f, (float) getWidth() - 40.0f, 1.0f);
     }
 
     void resized() override
     {
-        split.setBounds (556, 20, 144, 28);
-        display.setBounds (20, 84, 680, 232);
-        preset.setBounds (20, 330, 230, 28);
-        boxes[0].setBounds (262, 330, 150, 28);
-        boxes[1].setBounds (424, 330, 110, 28);
+        prev.setBounds (424, 32, 24, 24);
+        presetBar.setBounds (452, 30, 156, 28);
+        next.setBounds (612, 32, 24, 24);
+        saveButton.setBounds (644, 30, 56, 28);
+        display.setBounds (20, 98, 680, 218);
+        boxes[0].setBounds (20, 330, 150, 28);
+        boxes[1].setBounds (182, 330, 130, 28);
+        split.setBounds (326, 330, 150, 28);
         for (int i = 0; i < 6; ++i)
         {
             const int x = 20 + i * 113;
-            labels[i].setBounds (x, 372, 113, 16);
-            knobs[i].setBounds (x, 388, 113, 104);
+            labels[i].setBounds (x, 370, 113, 16);
+            knobs[i].setBounds (x, 386, 113, 104);
         }
     }
 
 private:
+    void refreshName() { presetBar.text = proc.presetName; presetBar.repaint(); }
+
+    void loadItem (const PresetItem& it)
+    {
+        if (it.factory >= 0)
+        {
+            proc.setCurve (presetCurve (it.factory));
+            proc.presetName = it.name;
+        }
+        else if (auto xml = juce::XmlDocument::parse (it.file))
+        {
+            proc.loadTree (juce::ValueTree::fromXml (*xml));
+            proc.presetName = it.name;
+        }
+        refreshName();
+    }
+
+    void step (int dir)
+    {
+        auto v = allPresets();
+        int idx = 0;
+        for (size_t i = 0; i < v.size(); ++i) if (v[i].name == proc.presetName) idx = (int) i;
+        idx = (idx + dir + (int) v.size()) % (int) v.size();
+        loadItem (v[(size_t) idx]);
+    }
+
+    void savePreset (const juce::String& rawName)
+    {
+        const auto name = juce::File::createLegalFileName (rawName.trim());
+        if (name.isEmpty()) return;
+        proc.presetName = name;
+        if (auto xml = proc.currentTree().createXml())
+            presetDir().getChildFile (name + ".lshp").replaceWithText (xml->toString());
+        refreshName();
+    }
+
+    void askSave()
+    {
+        auto* w = new juce::AlertWindow ("Save preset", "Name your preset:", juce::MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", proc.presetName);
+        w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        juce::Component::SafePointer<Editor> safe (this);
+        w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, w] (int r)
+        {
+            if (r == 1 && safe != nullptr) safe->savePreset (w->getTextEditorContents ("name"));
+        }), true);
+    }
+
+    void showMenu()
+    {
+        auto v = allPresets();
+        juce::PopupMenu menu, factory, del;
+        menu.addSectionHeader ("User presets");
+        int users = 0;
+        for (size_t i = 0; i < v.size(); ++i)
+        {
+            const bool tick = v[i].name == proc.presetName;
+            if (v[i].factory >= 0) factory.addItem ((int) i + 1, v[i].name, true, tick);
+            else { menu.addItem ((int) i + 1, v[i].name, true, tick); del.addItem ((int) i + 1001, v[i].name); ++users; }
+        }
+        if (users == 0) menu.addItem (9999, "No user presets yet", false, false);
+        menu.addSeparator();
+        menu.addSubMenu ("Factory curves", factory);
+        menu.addSeparator();
+        menu.addItem (2000, "Save preset...");
+        if (users > 0) menu.addSubMenu ("Delete preset", del);
+        menu.addItem (2001, "Show presets folder");
+
+        juce::Component::SafePointer<Editor> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetBar), [safe, v] (int r)
+        {
+            if (safe == nullptr || r == 0 || r == 9999) return;
+            if (r >= 1001 && r < 2000)      v[(size_t) (r - 1001)].file.moveToTrash();
+            else if (r == 2000)             safe->askSave();
+            else if (r == 2001)             presetDir().revealToUser();
+            else if (r >= 1 && r <= (int) v.size()) safe->loadItem (v[(size_t) (r - 1)]);
+        });
+    }
+
     Shaper& proc;
     LabzLook look;
     Display display;
-    juce::ComboBox preset, boxes[2];
+    PresetBar presetBar;
+    juce::ArrowButton prev { "prev", 0.5f, Labz::gold }, next { "next", 0.0f, Labz::gold };
+    juce::TextButton saveButton { "Save" };
+    juce::ComboBox boxes[2];
     juce::Slider knobs[6];
     juce::Label labels[6];
     juce::ToggleButton split { "Band Split" };
-    juce::String serif;
+    juce::Image markImg, wordImg;
     std::unique_ptr<APVTS::ComboBoxAttachment> boxLinks[2];
     std::unique_ptr<APVTS::SliderAttachment> knobLinks[6];
     std::unique_ptr<APVTS::ButtonAttachment> splitLink;
